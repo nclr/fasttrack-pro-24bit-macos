@@ -21,6 +21,12 @@ test: $(BUNDLE) $(TESTHOST) ../tools/ftconfig
 	$(TESTHOST) $(BUNDLE)
 	../tools/ftconfig release
 
+# The streaming code against a simulated card and clock: no hardware, no sound.
+sim: simtest.c FastTrack24.c
+	mkdir -p ../build
+	clang -O2 -Wall -Wno-unused-function -o ../build/simtest simtest.c -framework CoreAudio -framework CoreFoundation -framework IOKit
+	../build/simtest
+
 $(TESTHOST): testhost.c
 	mkdir -p ../build
 	clang -O2 -Wall -o $@ $< -framework CoreAudio -framework CoreFoundation

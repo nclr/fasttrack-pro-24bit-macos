@@ -53,10 +53,8 @@ static void str(AudioObjectID o, AudioObjectPropertySelector sel, const char *la
     printf("  %s: %s\n", label, b);
 }
 
-/* Simulates Core Audio's IO cycles: WriteMix on both output streams with advancing sample
- * time. Silence by default; FT_TONE=1 plays 440 Hz on outputs 1-2 and 660 Hz on 3-4. */
-static Float64 g_sample_time = 1024;
-
+/* Simulates Core Audio's IO cycles from StartIO on: WriteMix on both output streams, each
+ * block about one block ahead of the device clock. Silence by default; FT_TONE=1 plays 440 Hz on outputs 1-2 and 660 Hz on 3-4. */
 static void run_io(double seconds, Float64 rate) {
     float a[512 * 2], b[512 * 2];
     int tone = getenv("FT_TONE") != NULL;
@@ -65,6 +63,7 @@ static void run_io(double seconds, Float64 rate) {
     mach_timebase_info(&tb);
     uint64_t start = mach_absolute_time();
     double period = 512.0 / rate;
+    Float64 sample_time = 1024; /* starts over at every StartIO */
     for (int cycle = 0; cycle * period < seconds; cycle++) {
         for (int i = 0; i < 512; i++) {
             float x = tone ? 0.1f * (float)sin(pa) : 0, y = tone ? 0.1f * (float)sin(pb) : 0;
@@ -74,10 +73,10 @@ static void run_io(double seconds, Float64 rate) {
             b[2 * i] = b[2 * i + 1] = y;
         }
         AudioServerPlugInIOCycleInfo info = {0};
-        info.mOutputTime.mSampleTime = g_sample_time;
+        info.mOutputTime.mSampleTime = sample_time;
         (*drv)->DoIOOperation(drv, 2, 3, 1, kAudioServerPlugInIOOperationWriteMix, 512, &info, a, NULL);
         (*drv)->DoIOOperation(drv, 2, 6, 1, kAudioServerPlugInIOOperationWriteMix, 512, &info, b, NULL);
-        g_sample_time += 512;
+        sample_time += 512;
         uint64_t due = start + (uint64_t)((cycle + 1) * period * 1e9 * tb.denom / tb.numer);
         while (mach_absolute_time() < due) usleep(500);
     }

@@ -15,13 +15,15 @@
  * headphone jack with the A/B button out) and 3-4 (interface 3, S/PDIF out and the
  * headphone jack with the button in).
  *
- * Device clock: host time at the nominal rate (like any virtual device). The card's
- * 24-bit endpoints are adaptive, so the USB thread sends 44-45 / 47-49 samples per 1 ms
- * frame to follow a FIFO fill target instead of resampling. Samples pass through
+ * Device clock: host time at the nominal rate (like any virtual device). Each USB frame
+ * carries the audio that is due when it goes out, a fixed latency behind the device clock.
+ * The card's 24-bit endpoints are adaptive, so the USB thread sends 44-45 / 47-49 samples
+ * per 1 ms frame to stay on that clock instead of resampling. Samples pass through
  * unaltered at full volume.
  *
  * The device is published only while the card is attached and claimed. The USB stream
- * runs only while Core Audio does IO (and for QUIET_MS after). Anything that goes wrong on
+ * runs only while Core Audio does IO: as soon as IO stops, macOS drops this process to
+ * background priority, too low to keep up with the bus. Anything that goes wrong on
  * the bus may leave the card shifted, and the card cannot tell, so the plug-in then
  * re-enumerates it at the next quiet moment, keeping the device published.
  */
@@ -61,15 +63,15 @@ enum {
 enum {
     NCH = 2,
     ZERO_PERIOD = 16384,
-    RING = 32768,          /* FIFO frames, power of two */
-    TARGET = 1024,         /* FIFO fill to hold */
+    RING = 32768,          /* frames, power of two; Core Audio writes up to 2 x 4096 ahead */
+    TARGET = 1024,         /* how late Core Audio may write, in frames */
     ALT_24BIT = 2,         /* 24-bit, 44.1/48 kHz, adaptive */
     FRAMES_PER_SLOT = 4,   /* USB frames (ms) per isochronous transfer */
     NSLOT = 8,             /* transfers queued: 32 ms */
     MAX_PER_MS = 49,
     NIF = 2,
     NOUT = 4,              /* output channels: 1-2 on interface 2, 3-4 on interface 3 */
-    QUIET_MS = 5000,       /* silence before the stream stops (no IO) or the card is reset */
+    QUIET_MS = 5000,       /* silence before a suspect card is reset while IO runs */
 };
 static const int OUT_IFACES[NIF] = {2, 3};
 static const Float64 RATES[] = {44100.0, 48000.0};
@@ -95,11 +97,25 @@ static UInt64 g_anchor;
 static UInt64 g_ts_count;
 static Float64 g_host_ticks_per_sec;
 
+static int io_running(void) {
+    pthread_mutex_lock(&g_mutex);
+    int running = g_io_clients > 0;
+    pthread_mutex_unlock(&g_mutex);
+    return running;
+}
+
+/* From a sample's time on the device clock to the card: the USB queue, which is filled that
+ * far ahead, plus TARGET for Core Audio writing late. */
+static UInt32 latency_frames(void) {
+    return TARGET + (UInt32)(NSLOT * FRAMES_PER_SLOT * atomic_load(&g_rate) / 1000.0);
+}
+
 #pragma mark - Output ring: HAL IO thread -> USB thread
 
 /* Indexed by device sample time, so the two output streams stay sample-aligned. g_head is
- * one past the newest sample time written; the USB thread reads behind it and clears what
- * it has read. g_epoch changes when IO restarts, because sample time starts over. */
+ * one past the newest sample time written; the USB thread reads behind it, at the sample
+ * time that is due, and clears what it has read. g_epoch changes when IO restarts, because
+ * sample time starts over. */
 static float g_ring[RING][NOUT];
 static _Atomic int64_t g_head;
 static _Atomic unsigned g_epoch;
@@ -150,10 +166,12 @@ static StreamState g_state = ST_IDLE;
 static StopReason g_stop_reason;
 static Float64 g_stream_rate;
 static UInt64 g_next_frame;
-static double g_acc, g_fill_lp;
+static double g_acc, g_late_lp;
 static int64_t g_rpos;
 static unsigned g_seen_epoch;
-static int g_primed, g_inflight, g_parked, g_claim_tries;
+static int g_primed; /* g_rpos is on the device clock */
+static int g_dry;    /* reading past what Core Audio has written */
+static int g_inflight, g_parked, g_claim_tries;
 static int g_quiet_ms;  /* the stream has carried only silence for this long */
 static int g_fresh;     /* re-enumerated, and nothing since could have shifted the card */
 static int g_resetting; /* our re-enumeration: 1 = requested, 2 = the card has left */
@@ -178,23 +196,28 @@ static void set_present(int present) {
     notify(kObjDevice, kAudioDevicePropertyDeviceIsAlive);
 }
 
-static void fill_slot(Slot *s) {
-    int64_t head = atomic_load_explicit(&g_head, memory_order_acquire);
+/* Fill a transfer whose first frame goes out at host time `when`. What to send is looked up
+ * by time, not by how much is buffered: Core Audio writes a block one block length ahead,
+ * and blocks run from 15 to 4096 frames, so the buffered amount says little. */
+static void fill_slot(Slot *s, UInt64 when) {
+    pthread_mutex_lock(&g_mutex);
+    int running = g_io_clients > 0;
     unsigned epoch = atomic_load(&g_epoch);
-    if (epoch != g_seen_epoch) { /* IO restarted: sample time starts over */
+    int64_t head = atomic_load_explicit(&g_head, memory_order_acquire);
+    double due = (double)(int64_t)(when - g_anchor) / g_ticks_per_frame - latency_frames();
+    pthread_mutex_unlock(&g_mutex);
+
+    double late = due - (double)g_rpos;
+    if (epoch != g_seen_epoch || fabs(late) > TARGET) g_primed = 0;
+    if (!g_primed) { /* new stream, IO restarted (sample time starts over) or frames were skipped */
         g_seen_epoch = epoch;
-        g_primed = 0;
-        g_rpos = 0;
-    }
-    /* Prime once TARGET new samples are buffered. After running dry, g_rpos == head, so
-     * this waits for fresh audio instead of replaying the cleared ring. */
-    if (!g_primed && head - g_rpos >= TARGET) {
-        g_rpos = head - TARGET;
+        g_rpos = llround(due); /* negative before the first sample: silence */
+        g_late_lp = late = 0;
         g_primed = 1;
+        g_dry = 0;
     }
-    double fill = g_primed ? (double)(head - g_rpos) : TARGET;
-    g_fill_lp += 0.02 * (fill - g_fill_lp);
-    double corr = (g_fill_lp - TARGET) / TARGET * 0.002;
+    g_late_lp += 0.02 * (late - g_late_lp);
+    double corr = g_late_lp / TARGET * 0.002;
     if (corr > 0.001) corr = 0.001;
     if (corr < -0.001) corr = -0.001;
 
@@ -208,16 +231,17 @@ static void fill_slot(Slot *s) {
         if (n > MAX_PER_MS) n = MAX_PER_MS;
         for (int i = 0; i < n; i++) {
             float frame[NOUT] = {0};
-            if (g_primed && g_rpos < head) {
+            if (g_rpos >= 0 && g_rpos < head) {
                 float *src = g_ring[g_rpos & (RING - 1)];
                 memcpy(frame, src, sizeof frame);
                 memset(src, 0, sizeof frame);
-                g_rpos++;
+                g_dry = 0;
                 for (int c = 0; c < NOUT; c++) loud |= fabsf(frame[c]) >= SILENCE;
-            } else if (g_primed) {
-                g_primed = 0; /* ran dry: output silence until TARGET is buffered again */
+            } else if (running && head > 0 && g_rpos >= head && !g_dry) {
+                g_dry = 1; /* Core Audio is late: silence, and stay on the clock */
                 g_underruns++;
             }
+            g_rpos++;
             for (int k = 0; k < NIF; k++) {
                 if (!g_if[k]) continue;
                 put24(dst[k], frame[2 * k]);
@@ -255,10 +279,12 @@ static void usb_error(IOReturn r) {
     suspect(r);
 }
 
-static UInt64 bus_frame(void) {
+/* The current USB frame, and the host time it was read at. */
+static UInt64 bus_frame(UInt64 *host) {
     AbsoluteTime at;
-    UInt64 bus = 0;
-    if (g_if[0]) (*g_if[0])->GetBusFrameNumber(g_if[0], &bus, &at);
+    UInt64 bus = 0, now = mach_absolute_time();
+    if (g_if[0] && (*g_if[0])->GetBusFrameNumber(g_if[0], &bus, &at) == kIOReturnSuccess) memcpy(&now, &at, sizeof now);
+    if (host) *host = now;
     return bus;
 }
 
@@ -279,11 +305,17 @@ static void begin_stop(StopReason why) {
     maybe_finish();
 }
 
+/* IO has stopped and everything it wrote has been handed to the controller. */
+static int played_out(void) {
+    return !io_running() && g_rpos >= atomic_load(&g_head);
+}
+
 /* A transfer's writes have all completed (or been dropped): reuse the slot. */
 static void slot_done(Slot *s) {
-    if (g_state == ST_STREAMING && g_stream_rate != atomic_load(&g_rate)) begin_stop(STOP_RATE);
-    if (g_state == ST_STREAMING) submit(s);
-    else maybe_finish();
+    if (g_state != ST_STREAMING) maybe_finish();
+    else if (g_stream_rate != atomic_load(&g_rate)) begin_stop(STOP_RATE);
+    else if (played_out()) begin_stop(g_fresh ? STOP_IDLE : STOP_RESET);
+    else submit(s);
 }
 
 static void issue(Slot *s);
@@ -316,7 +348,7 @@ static void park(Slot *s, int refill) {
 /* Hand the slot's writes to the controller. A write for a frame beyond the controller's
  * scheduling window is refused as "too new": keep it and retry shortly, so no audio is lost. */
 static void issue(Slot *s) {
-    int too_new = 0, gone = 0;
+    int too_new = 0, gone = 0, ended = 0;
     for (int k = 0; k < NIF; k++) {
         if (!s->todo[k]) continue;
         if (!g_if[k]) {
@@ -330,11 +362,14 @@ static void issue(Slot *s) {
             g_inflight++;
         } else if (r == kIOReturnIsoTooNew) {
             too_new = 1;
+        } else if (r == kIOReturnIsoTooOld && !io_running()) {
+            s->todo[k] = 0; /* late with the last of the audio, see submit() */
+            ended = 1;
         } else {
             s->todo[k] = 0; /* too late or failed: this transfer is lost */
             g_gaps++;
             usb_error(r);
-            if (g_logged++ < 10) LOG("WriteIsochPipeAsync: 0x%x (frame %llu, bus %llu)", r, s->frame, bus_frame());
+            if (g_logged++ < 10) LOG("WriteIsochPipeAsync: 0x%x (frame %llu, bus %llu)", r, s->frame, bus_frame(NULL));
             if (r == kIOReturnNoDevice || r == kIOReturnNotOpen || r == kIOReturnNotResponding) gone = 1;
         }
     }
@@ -345,6 +380,7 @@ static void issue(Slot *s) {
         park(s, 1); /* nothing in flight: refill on a timer rather than recursing */
     }
     if (gone) begin_stop(STOP_GONE);
+    else if (ended) begin_stop(g_fresh ? STOP_IDLE : STOP_RESET);
 }
 
 /* Every frame should have gone out whole. One that did not may have delivered part of a
@@ -378,13 +414,22 @@ static void on_done(void *refcon, IOReturn result, void *arg0) {
 }
 
 static void submit(Slot *s) {
-    UInt64 bus = bus_frame();
-    if (g_next_frame < bus + 4) { /* fell behind the bus: skip ahead, leaving a gap */
-        g_gaps++;
-        suspect(0);
-        g_next_frame = bus + 8;
+    UInt64 host, bus = bus_frame(&host);
+    if (g_next_frame < bus + 4) { /* fell behind the bus */
+        if (!io_running()) {
+            /* Playing out the last of the audio at background priority. The queue ran empty
+             * between whole frames, exactly as when the stream stops: just stop. */
+            begin_stop(g_fresh ? STOP_IDLE : STOP_RESET);
+            return;
+        }
+        if (atomic_load(&g_epoch) == g_seen_epoch) { /* not if a new playback began meanwhile: a restart */
+            g_gaps++;
+            suspect(0);
+        }
+        g_next_frame = bus + 8; /* skip ahead, leaving a gap */
+        g_primed = 0;           /* and skip the audio that was due in it */
     }
-    fill_slot(s);
+    fill_slot(s, host + (UInt64)((double)(g_next_frame - bus) * g_host_ticks_per_sec / 1000.0));
     s->frame = g_next_frame;
     g_next_frame += FRAMES_PER_SLOT;
     for (int k = 0; k < NIF; k++) s->todo[k] = g_if[k] != NULL;
@@ -427,11 +472,10 @@ static void start_stream(void) {
     for (int k = 0; k < NIF; k++)
         if (g_if[k]) set_endpoint_rate(g_if[k], g_pipe[k], g_stream_rate);
     g_acc = 0;
-    g_fill_lp = TARGET;
     g_primed = 0;
     g_quiet_ms = 0;
     g_logged = 0;
-    g_next_frame = bus_frame() + 16; /* first submissions can be slow: leave headroom */
+    g_next_frame = bus_frame(NULL) + 16; /* first submissions can be slow: leave headroom */
     g_state = ST_STREAMING;
     for (int i = 0; i < NSLOT && g_state == ST_STREAMING; i++) submit(&g_slot[i]);
     LOG("streaming 24-bit / %.0f Hz", g_stream_rate);
@@ -570,27 +614,13 @@ static void poke(void) {
     CFRunLoopWakeUp(g_usb_rl);
 }
 
-static int io_running(void) {
-    pthread_mutex_lock(&g_mutex);
-    int running = g_io_clients > 0;
-    pthread_mutex_unlock(&g_mutex);
-    return running;
-}
-
 static void finish_stop(void) {
-    switch (g_stop_reason) {
-    case STOP_RATE:
-        LOG("restarting stream for the new sample rate");
-        start_stream();
-        return;
-    case STOP_IDLE:
-    case STOP_RESET:
-        LOG("stream stopped (%{public}s)", g_stop_reason == STOP_IDLE ? "nothing playing" : "to reset the card");
+    static const char *const why[] = {[STOP_RATE] = "new sample rate", [STOP_IDLE] = "nothing playing", [STOP_RESET] = "to reset the card"};
+    if (g_stop_reason != STOP_GONE) {
+        LOG("stream stopped (%{public}s)", why[g_stop_reason]);
         g_state = ST_READY;
-        poke(); /* service() resets the card if needed, outside this completion */
+        poke(); /* service() resets the card if needed and restarts the stream if IO runs */
         return;
-    case STOP_GONE:
-        break;
     }
     g_state = ST_IDLE;
     close_interfaces();
@@ -703,16 +733,17 @@ static void on_leave(void *refcon, io_iterator_t it) {
     }
 }
 
-/* Keeps the stream in line with Core Audio's IO and resets a suspect card while it is
- * quiet. Runs every second, when IO starts, after a stream stops and after waking. */
+/* Starts the stream when Core Audio does IO and resets a suspect card while it is quiet.
+ * Runs every second, when IO starts, after a stream stops and after waking. When IO stops,
+ * slot_done() ends the stream. */
 static void service(void) {
     if (g_sleeping) return;
     int running = io_running();
     if (g_state == ST_READY) {
         if (!g_fresh) reset_quietly(); /* before the next stream, not during it */
         else if (running) start_stream();
-    } else if (g_state == ST_STREAMING && g_quiet_ms >= QUIET_MS && (!g_fresh || !running)) {
-        begin_stop(g_fresh ? STOP_IDLE : STOP_RESET);
+    } else if (g_state == ST_STREAMING && g_quiet_ms >= QUIET_MS && !g_fresh) {
+        begin_stop(STOP_RESET);
     }
 }
 
@@ -834,10 +865,6 @@ static AudioStreamBasicDescription format_at(Float64 rate) {
         .mBitsPerChannel = 32,
     };
     return f;
-}
-
-static UInt32 latency_frames(void) {
-    return TARGET + (UInt32)(NSLOT * FRAMES_PER_SLOT * atomic_load(&g_rate) / 1000.0);
 }
 
 static Float32 scalar_to_db(Float32 s) {
@@ -1134,7 +1161,7 @@ static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d, A
     CFNumberRef n = CFNumberCreate(NULL, kCFNumberDoubleType, &r);
     g_host->WriteToStorage(g_host, CFSTR("rate"), n);
     CFRelease(n);
-    LOG("sample rate %.0f", r); /* the USB thread restarts the stream on its next completion */
+    LOG("sample rate %.0f", r); /* the USB thread ends a running stream on its next completion */
     return 0;
 }
 

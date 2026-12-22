@@ -50,6 +50,7 @@ The plug-in is ad-hoc signed during the build; no Apple developer account is nee
 Optional checks:
 
 ```sh
+make -C driver sim   # runs the streaming code against a simulated card: no hardware, no sound
 make test       # loads the plug-in outside coreaudiod and streams silence (do this before installing)
 FT_TONE=1 make -C driver test   # same, with 440 Hz on outputs 1-2 and 660 Hz on 3-4
 /usr/bin/log stream --predicate 'subsystem == "com.github.nclr.fasttrack24"'   # live plug-in log
@@ -112,15 +113,19 @@ of the two the headphones hear.
    matching off, so the macOS driver (`usbaudiod`) does not attach.
 2. It opens output interfaces 2 and 3, selects alt 2 and sets the endpoint sample rate.
 3. Each output stream is written into a ring indexed by sample time, so the two pairs stay
-   sample-aligned. Audio is converted from float to 24-bit in the card's byte order and
-   streamed with isochronous writes. The endpoints are adaptive, so instead of
-   resampling the plug-in sends 44–45 or 47–49 samples per 1 ms USB frame to follow the
-   device clock. At full volume samples pass through unaltered.
+   sample-aligned. Each USB frame takes the audio that is due when it goes out, a fixed
+   latency behind the device clock, whatever block size the app uses (15 to 4096 samples).
+   Audio is converted from float to 24-bit in the card's byte order and streamed with
+   isochronous writes. The endpoints are adaptive, so instead of resampling the plug-in
+   sends 44–45 or 47–49 samples per 1 ms USB frame to follow the device clock. At full
+   volume samples pass through unaltered.
 4. The stream runs only while an app plays to the device: it starts when Core Audio starts
-   IO and stops 5 s after IO stops. It also stops before the Mac sleeps.
-5. Any USB error, gap or frame that did not go out whole may have shifted the card, and
-   the card cannot tell. After one, the plug-in re-enumerates the card once it has played
-   5 s of silence (or nothing plays). The device stays in the list meanwhile, so the output
+   IO and stops when IO stops, once the last audio is out. macOS drops the plug-in to
+   background priority at that point, where it can't keep up with the bus. The stream also
+   stops before the Mac sleeps.
+5. Any USB error, gap or frame that did not go out whole during playback may have shifted
+   the card, and the card cannot tell. After one, the plug-in re-enumerates the card once
+   it has played 5 s of silence (or nothing plays). The device stays in the list meanwhile, so the output
    selection does not change; sound started during the few seconds of the reset is lost.
    The same happens after waking if the stream was still running when the Mac went to sleep.
 6. When the card is unplugged, the device disappears; when it comes back, it is
@@ -218,6 +223,15 @@ Results with alt 2 at 48 kHz (the first ones on a card in an unknown state, see 
   stream was healthy again but the card did not play, and kept not playing until the Mac
   restarted. Version 1.6 streams only while something plays and resets the card after USB
   trouble.
+- Plug-in 1.6 cut the sound about 12 times a second in some playbacks from Safari's engine
+  (WebKit). It held 1024 samples and those came in blocks of 4096, so each block played for
+  21 ms and was followed by 64 ms of silence. Core Audio's log showed one underrun per
+  block, and silence played in 4096-sample blocks gave the same count.
+- 1.6 also reset the card after most playbacks. It streamed for 5 s after playback ended,
+  while macOS (seen on 27.3) had already dropped the plug-in's process from real-time to
+  background priority. The USB thread then ran late and took that for USB trouble: of 92
+  such resets in the log, none began during playback. The same drop probably caused the
+  errors 1.5 logged at night. Version 1.7 fixes both.
 
 ## Repository layout
 
