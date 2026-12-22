@@ -103,7 +103,9 @@ The card has two independent stereo outputs, and the device shows both:
 | 1–2 | Outputs 1-2 (headphones A) | 2 | main outputs 1–2; headphones with the A/B button **out** |
 | 3–4 | Outputs 3-4 (headphones B, S/PDIF) | 3 | outputs 3–4 and S/PDIF out; headphones with the A/B button **in** |
 
-Ordinary apps (Music, browsers, system sounds) play on channels 1–2. A DAW can send a
+Ordinary apps (Music, browsers, video players, system sounds) play on channels 1–2. The
+device names those two its left and right speakers, so macOS mixes surround sound (5.1,
+7.1) and mono down to them, as it does for any stereo output. A DAW can send a
 separate mix, such as a cue or monitor mix, to channels 3–4. The A/B button chooses which
 of the two the headphones hear.
 

@@ -1,6 +1,7 @@
 /* Runs the plug-in's streaming code against a simulated card and clock: no hardware, no
  * sound, a few seconds. Every sample carries its own sample time, so a cut, a repeat or a
  * wrong delay shows in what reaches the "card". Run with: make -C driver sim */
+#include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
@@ -147,6 +148,45 @@ static int clean(void) { return !g_cuts && !g_wrong && !g_gaps && !g_underruns &
 static int on_time(double slack) { return fabs(g_delay_lo - latency_frames()) < slack && fabs(g_delay_hi - latency_frames()) < slack; }
 static int all_played(void) { return g_samples == NIF * (g_t - g_t0); }
 
+static void expect(const char *what, int ok) {
+    printf("  %-4s %s\n", ok ? "ok" : "FAIL", what);
+    g_failed += !ok;
+}
+
+/* Where Core Audio puts each channel of common formats, going by the layout the device reports:
+ * everything but the LFE belongs on the stereo pair, nothing on outputs 3-4. */
+static void test_layout(void) {
+    static const struct { const char *what; AudioChannelLayoutTag tag; int n, lfe; } in[] = {
+        {"mono", kAudioChannelLayoutTag_Mono, 1, -1},
+        {"stereo", kAudioChannelLayoutTag_Stereo, 2, -1},
+        {"5.1", kAudioChannelLayoutTag_MPEG_5_1_A, 6, 3},
+        {"7.1", kAudioChannelLayoutTag_MPEG_7_1_C, 8, 3},
+    };
+    puts("channel layout:");
+    AudioObjectPropertyAddress a = {kAudioDevicePropertyPreferredChannelLayout, kAudioObjectPropertyScopeOutput, 0};
+    union { AudioChannelLayout l; uint8_t bytes[512]; } dev = {0};
+    UInt32 size = 0, got = 0, pair[2] = {0};
+    OSStatus s = GetPropertyDataSize(NULL, kObjDevice, 0, &a, 0, NULL, &size);
+    if (!s) s = GetPropertyData(NULL, kObjDevice, 0, &a, 0, NULL, size, &got, &dev);
+    expect("one label for each output", !s && got == size && dev.l.mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions &&
+          dev.l.mNumberChannelDescriptions == NOUT && size == offsetof(AudioChannelLayout, mChannelDescriptions[NOUT]));
+    a.mSelector = kAudioDevicePropertyPreferredChannelsForStereo;
+    s = GetPropertyData(NULL, kObjDevice, 0, &a, 0, NULL, sizeof pair, &got, pair);
+    expect("left and right are the stereo pair", !s && pair[0] == 1 && pair[1] == 2 && dev.l.mNumberChannelDescriptions >= 2 &&
+          dev.l.mChannelDescriptions[0].mChannelLabel == kAudioChannelLabel_Left &&
+          dev.l.mChannelDescriptions[1].mChannelLabel == kAudioChannelLabel_Right);
+    for (size_t k = 0; k < sizeof in / sizeof *in; k++) {
+        AudioChannelLayout from = {.mChannelLayoutTag = in[k].tag};
+        const AudioChannelLayout *io[2] = {&from, &dev.l};
+        Float32 mix[8][NOUT] = {{0}};
+        size = (UInt32)(sizeof mix[0] * (size_t)in[k].n);
+        int ok = AudioFormatGetProperty(kAudioFormatProperty_MatrixMixMap, sizeof io, io, &size, mix) == 0;
+        for (int c = 0; c < in[k].n; c++) ok &= (c == in[k].lfe || mix[c][0] > 0 || mix[c][1] > 0) && mix[c][2] == 0 && mix[c][3] == 0;
+        if (in[k].n != 2) ok &= mix[in[k].n == 1 ? 0 : 2][0] == mix[in[k].n == 1 ? 0 : 2][1]; /* mono and centre: in the middle */
+        expect(in[k].what, ok);
+    }
+}
+
 int main(void) {
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
@@ -158,6 +198,8 @@ int main(void) {
     g_state = ST_READY;
     g_fresh = 1;
     char what[99];
+
+    test_layout();
 
     puts("every block size, both rates, card clock 100 ppm off:");
     const UInt32 blocks[] = {15, 512, 1024, 2048, 4096};

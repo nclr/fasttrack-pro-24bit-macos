@@ -41,6 +41,7 @@
 #include <os/log.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -1007,8 +1008,21 @@ static OSStatus get_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
             PUT_ARRAY(UInt32, ch, 2);
         }
         case kAudioDevicePropertyPreferredChannelLayout: {
-            AudioChannelLayout l = {.mChannelLayoutTag = kAudioChannelLayoutTag_DiscreteInOrder | NOUT};
-            PUT(AudioChannelLayout, l);
+            /* What each output is for. Players mix mono and surround sound to fit this: with no left and
+             * right in it, the centre of a 5.1 film goes to output 3 alone. The card's descriptors call
+             * both of its pairs front left/right, but a position belongs to one channel: the pair for
+             * stereo has it, and outputs 3-4 are for whatever an app sends there by number. */
+            static const AudioChannelLabel labels[NOUT] = {kAudioChannelLabel_Left, kAudioChannelLabel_Right,
+                                                           kAudioChannelLabel_Unknown, kAudioChannelLabel_Unknown};
+            *size = (UInt32)offsetof(AudioChannelLayout, mChannelDescriptions[NOUT]);
+            if (out) {
+                AudioChannelLayout *l = out;
+                memset(l, 0, *size);
+                l->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
+                l->mNumberChannelDescriptions = NOUT;
+                for (int i = 0; i < NOUT; i++) l->mChannelDescriptions[i].mChannelLabel = labels[i];
+            }
+            return 0;
         }
         case kAudioObjectPropertyElementName: {
             static const CFStringRef names[NOUT] = {CFSTR("Output 1"), CFSTR("Output 2"), CFSTR("Output 3"), CFSTR("Output 4")};
